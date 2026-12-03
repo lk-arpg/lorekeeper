@@ -594,8 +594,9 @@ class InventoryManager extends Service {
      * @param mixed $owner
      * @param mixed $itemId
      * @param mixed $quantityRequired
+     * @param bool  $lockForUpdate
      */
-    public function getDebitableStacks($owner, $itemId, $quantityRequired) {
+    public function getDebitableStacks($owner, $itemId, $quantityRequired, $lockForUpdate = false) {
         $stacks = [];
         $totalAvailable = 0;
 
@@ -604,7 +605,7 @@ class InventoryManager extends Service {
                 ['user_id', '=', $owner->id],
                 ['item_id', '=', $itemId],
                 ['count', '>', 0],
-            ])->get()->filter(function ($stack) {
+            ])->when($lockForUpdate, fn ($query) => $query->lockForUpdate())->get()->filter(function ($stack) {
                 return $stack->getAvailableQuantityAttribute() > 0;
             });
         } else {
@@ -612,7 +613,7 @@ class InventoryManager extends Service {
                 ['character_id', '=', $owner->id],
                 ['item_id', '=', $itemId],
                 ['count', '>', 0],
-            ])->get()->filter(function ($stack) {
+            ])->when($lockForUpdate, fn ($query) => $query->lockForUpdate())->get()->filter(function ($stack) {
                 return $stack->getAvailableQuantityAttribute() > 0;
             });
         }

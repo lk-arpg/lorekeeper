@@ -2,9 +2,8 @@
 
 namespace App\Services;
 
-use App\Models\Limit\Limit;
 use App\Models\Submission\Submission;
-use App\Models\User\UserItem;
+use App\Models\User\User;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
 
@@ -29,65 +28,77 @@ class LimitManager extends Service {
      *
      * @param mixed $object
      * @param mixed $is_unlock
+     *
+     * @return bool
      */
     public function checkLimits($object, $is_unlock = false) {
+        $limits = getLimits($object);
+        if (!$limits || $limits->isEmpty()) {
+            return true;
+        }
+
+        DB::beginTransaction();
+
         try {
             $user = Auth::user();
-
-            $limits = hasLimits($object) ? getLimits($object) : [];
-            if (!count($limits)) {
-                return true;
+            if (!$user) {
+                throw new \Exception('You must be logged in to complete this action.');
             }
 
-            if ($limits->first()->is_unlocked) {
-                if (!$user) {
-                    throw new \Exception('You must be logged in to complete this action.');
-                }
-
-                if (hasUnlockedLimits($user, $object)) {
-                    return true;
-                }
+            User::whereKey($user->id)->lockForUpdate()->firstOrFail();
+            $settings = $limits->first();
+            if ($settings->is_unlocked && $user->unlockedLimits()->where('object_model', get_class($object))->where('object_id', $object->id)->lockForUpdate()->first()) {
+                return $this->commitReturn(true);
             }
 
-            // if the limit is not unlocked, check if it is auto unlocked
-            if (!$is_unlock && !$limits->first()->is_auto_unlocked) {
-                throw new \Exception(($limits->first()->object->displayName ?? $limits->first()->object->name).' requires manual unlocking!');
+            if ($settings->is_unlocked && !$is_unlock && !$settings->is_auto_unlocked) {
+                throw new \Exception(($object->displayName ?? $object->name).' requires manual unlocking!');
             }
 
-            $plucked_stacks = [];
+            if ($is_unlock && !$settings->is_unlocked) {
+                throw new \Exception('These requirements are checked each time you use this feature.');
+            }
+
+            $inventory = new InventoryManager;
+            $itemCosts = [];
+            $logData = 'Used in '.($object->displayName ?? $object->name).' limit requirements.';
             foreach ($limits as $limit) {
+                $asset = $limit->limit;
+                if (!$asset || ($limit->limit_type == 'currency' && !$asset->is_user_owned)) {
+                    throw new \Exception('A requirement is currently unavailable.');
+                }
+
                 switch ($limit->limit_type) {
                     case 'prompt':
                         // check at least quantity of prompts has been approved
                         if (Submission::where('user_id', $user->id)->where('status', 'Approved')->where('prompt_id', $limit->limit_id)->count() < $limit->quantity) {
-                            throw new \Exception('You have not completed the prompt '.$limit->limit->displayName.' enough times to complete this action.');
+                            throw new \Exception('You have not completed the prompt '.$asset->displayName.' enough times to complete this action.');
                         }
                         break;
                     case 'item':
-                        if (!$user->items()->where('item_id', $limit->limit_id)->sum('count') >= $limit->quantity) {
-                            throw new \Exception('You do not have enough of the item '.$limit->object->name.' to complete this action.');
+                        if ($user->items()->where('item_id', $limit->limit_id)->sum('count') < $limit->quantity) {
+                            throw new \Exception('You do not have enough of the item '.$asset->displayName.' to complete this action.');
                         }
 
-                        if ($limit->debit) {
-                            $stacks = UserItem::where('user_id', $user->id)->where('item_id', $limit->limit_id)->orderBy('count', 'asc')->get(); // asc because pop() removes from the end
-
-                            $count = $limit->quantity;
-                            while ($count > 0) {
-                                $stack = $stacks->pop();
-                                $quantity = $stack->count >= $count ? $count : $stack->count;
-                                $count -= $quantity;
-                                $plucked_stacks[$stack->id] = $quantity;
+                        if ($limit->debit && $limit->quantity > 0) {
+                            // key by item id
+                            $quantity = ($itemCosts[$limit->limit_id]['quantity'] ?? 0) + $limit->quantity;
+                            $stacks = $inventory->getDebitableStacks($user, $limit->limit_id, $quantity, true);
+                            if (!$stacks) {
+                                throw new \Exception('You do not have enough available copies of '.$asset->displayName.' to complete this action.');
                             }
+
+                            $itemCosts[$limit->limit_id] = ['quantity' => $quantity, 'stacks' => $stacks];
                         }
                         break;
                     case 'currency':
-                        if (DB::table('user_currencies')->where('user_id', $user->id)->where('currency_id', $limit->limit_id)->value('quantity') < $limit->quantity) {
-                            throw new \Exception('You do not have enough '.$limit->limit->displayName.' to complete this action.');
+                        if (DB::table('user_currencies')->where('user_id', $user->id)->where('currency_id', $limit->limit_id)->lockForUpdate()->value('quantity') < $limit->quantity) {
+                            throw new \Exception('You do not have enough '.$asset->displayName.' to complete this action.');
                         }
 
-                        if ($limit->debit) {
+                        if ($limit->debit && $limit->quantity > 0) {
                             $service = new CurrencyManager;
-                            if (!$service->debitCurrency($user, null, 'Limit Requirements', 'Used in '.$limit->object->displayName.' limit requirements.', $limit->limit, $limit->quantity)) {
+                            if (!$service->debitCurrency($user, null, 'Limit Requirements', $logData, $asset, $limit->quantity)) {
                                 foreach ($service->errors()->getMessages()['error'] as $error) {
                                     flash($error)->error();
                                 }
@@ -103,34 +114,29 @@ class LimitManager extends Service {
                 }
             }
 
-            if (count($plucked_stacks)) {
-                $inventoryManager = new InventoryManager;
-                $type = 'Limit Requirements';
-                $data = [
-                    'data' => 'Used in '.($limit->object->displayName ?? $limit->object->name).'\'s limit requirements.',
-                ];
-
-                foreach ($plucked_stacks as $id=>$quantity) {
-                    $stack = UserItem::find($id);
-                    if (!$inventoryManager->debitStack($user, $type, $data, $stack, $quantity)) {
+            foreach ($itemCosts as $cost) {
+                foreach ($cost['stacks'] as $stack) {
+                    if (!$inventory->debitStack($user, 'Limit Requirements', ['data' => $logData], $stack['stack'], $stack['quantity'])) {
                         throw new \Exception('Items could not be removed.');
                     }
                 }
             }
 
-            if ($limits->first()->is_unlocked && $limits->first()->is_auto_unlocked || $is_unlock) {
+            if ($settings->is_unlocked) {
                 $user->unlockedLimits()->create([
                     'object_model' => get_class($object),
                     'object_id'    => $object->id,
                 ]);
-            } elseif (!$is_unlock && $limits->first()->is_unlocked && !$limits->first()->is_auto_unlocked) {
-                throw new \Exception(($limits->first()->object->displayName ?? $limits->first()->object->name).' requires manual unlocking!');
+                // clear the unlocked limits relation so it will be reloaded next time
+                $user->unsetRelation('unlockedLimits');
             }
 
-            return true;
+            return $this->commitReturn(true);
         } catch (\Exception $e) {
             $this->setError('error', $e->getMessage());
         }
+
+        return $this->rollbackReturn(false);
     }
 
     /**

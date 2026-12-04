@@ -54,7 +54,8 @@
                     "PKSA-d5tc-s1qs-h781": "Do not use APP_DEBUG=true on a live website. Only use it on a local copy.",
                     "PKSA-w9tt-7782-78jx": "Lorekeeper core does not use the Storage facade. If Storage is used and league\\flysystem is <=3.35.2, consider creating a custom PathNormalizer in App\\Filesystem with the containing fix. Then, define custom storage drivers for live and local where the Flysystem configuration uses the custom PathNormalizer.",
                     "PKSA-b41t-wbzk-9q51": "Lorekeeper core does not use TokenGuard authentication. If an API is desired, use Laravel Sanctum or Passport. Do not use the built-in 'token' auth guard.",
-                    "PKSA-yxbx-3c9s-cjt9": "Concurrency is not present in Laravel 10 or below."
+                    "PKSA-yxbx-3c9s-cjt9": "Concurrency is not present in Laravel 10 or below.",
+                    "PKSA-7567-ypy7-f3yn": "Lorekeeper core does not use the multiple_of validation rule, and most websites will have a limit on how much memory PHP can consume. If using the validation rule on user input, ensure PHP's memory limit is set to a reasonable value and validate input with min and max rules."
                 }
             }
         }
